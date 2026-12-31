@@ -92,7 +92,7 @@ public struct SecurityCodeSignatureValidator: CodeSignatureValidating {
 /// 更新流程的无界面 async 入口：拉 appcast（多源竞速 + 验签）→ 下载（多镜像并发 + SHA-256）→
 /// 解压校验（清单安全 / 体积上限 / bundle id / 代码签名 / 清 quarantine）→ 安装 / 回滚。
 ///
-/// 所有外部依赖（网络、解压、代码签名校验、文件系统）都可注入，便于单测与本地 stub。
+/// 所有外部依赖（网络、解压、代码签名校验、文件系统、替换前的守护处理）都可注入，便于单测与本地 stub。
 public final class UpdateSession: @unchecked Sendable {
     public let configuration: AppUpdaterConfiguration
     public let installer: UpdateInstaller
@@ -101,6 +101,8 @@ public final class UpdateSession: @unchecked Sendable {
     public let signatures: CodeSignatureValidating
     public let fileManager: FileManager
     public let log: UpdaterLog
+    /// 替换前停守护 / 失败后恢复（默认按 `configuration` 走 AppWatchdog 的 `WatchdogMaintenance`）
+    public let watchdog: WatchdogReplacementHandling
 
     /// 当前运行 App 的 Team ID：构造时缓存一次。
     /// 安装阶段旧 App 被移到备份后 `runningAppURL` 路径已经不存在，不能再现读（会得到 nil → fail-closed 误拒）。
@@ -110,7 +112,8 @@ public final class UpdateSession: @unchecked Sendable {
                 network: UpdateHTTPClient = URLSessionUpdateHTTPClient(),
                 archive: ArchiveTooling = SystemArchiveTooling(),
                 signatures: CodeSignatureValidating = SecurityCodeSignatureValidator(),
-                fileManager: FileManager = .default) {
+                fileManager: FileManager = .default,
+                watchdog: WatchdogReplacementHandling? = nil) {
         self.configuration = configuration
         self.installer = UpdateInstaller(paths: configuration.paths)
         self.network = network
@@ -118,6 +121,10 @@ public final class UpdateSession: @unchecked Sendable {
         self.signatures = signatures
         self.fileManager = fileManager
         self.log = UpdaterLog(configuration: configuration)
+        self.watchdog = watchdog ?? AppWatchdogReplacementHandler(
+            isEnabled: configuration.preparesWatchdogForReplacement,
+            restore: configuration.restoreWatchdogAfterFailedReplacement
+        )
         if let explicit = configuration.expectedTeamIdentifier, !explicit.isEmpty {
             self.cachedRunningTeamIdentifier = explicit
         } else {
@@ -581,26 +588,49 @@ public final class UpdateSession: @unchecked Sendable {
     }
 
     /// 替换安装（内部再验两次签名；失败自动回滚）。
+    ///
+    /// 真正替换前先调 `watchdog.prepareForReplacement(appAt: targetURL, runningPID:)`（best-effort：
+    /// `launchctl bootout` 旧守护 + 清旧主进程的 running 标记；目标 App 没守护 / 开关关闭时是 no-op，不报错）。
+    /// 替换失败（含内部回滚）后调 `watchdog.restoreAfterFailedReplacement()` 让宿主重新登记守护，不掩盖原错误。
     @discardableResult
-    public func install(newApp: URL, replacing target: URL? = nil, verifySignature: Bool = true) throws -> UpdateInstaller.Result {
+    public func install(newApp: URL, replacing target: URL? = nil, verifySignature: Bool = true,
+                        runningPID: Int32 = getpid()) throws -> UpdateInstaller.Result {
         guard let targetURL = target ?? installTarget() else {
             throw UpdateInstallError.cannotReplace
         }
         let verify: (URL) throws -> Void = verifySignature
             ? { [self] url in try self.verifyCodeSignature(ofAppAt: url) }
             : { _ in }
-        return try installer.install(newApp: newApp, replacing: targetURL,
-                                     backupDirectory: configuration.backupDirectory,
-                                     fileManager: fileManager, verify: verify)
+        prepareWatchdogForReplacement(at: targetURL, runningPID: runningPID)
+        do {
+            return try installer.install(newApp: newApp, replacing: targetURL,
+                                         backupDirectory: configuration.backupDirectory,
+                                         fileManager: fileManager, verify: verify)
+        } catch {
+            // 目标没被换掉（或已回滚到旧版）：把守护补回来，不掩盖原错误
+            watchdog.restoreAfterFailedReplacement()
+            throw error
+        }
     }
 
-    /// 回滚：把备份里的旧 App 验签后放回原位
+    /// 回滚：把备份里的旧 App 验签后放回原位。回滚成功后让宿主重新登记守护（旧版继续运行期间也有守护）。
     @discardableResult
     public func rollback(backupURL: URL, to target: URL, verifySignature: Bool = true) -> Bool {
         let verify: (URL) throws -> Void = verifySignature
             ? { [self] url in try self.verifyCodeSignature(ofAppAt: url) }
             : { _ in }
-        return installer.rollback(backupURL: backupURL, to: target, fileManager: fileManager, verify: verify)
+        let restored = installer.rollback(backupURL: backupURL, to: target, fileManager: fileManager, verify: verify)
+        if restored {
+            watchdog.restoreAfterFailedReplacement()
+        }
+        return restored
+    }
+
+    /// 替换前停守护（不抛错；有动作才记日志）
+    private func prepareWatchdogForReplacement(at targetURL: URL, runningPID: Int32) {
+        guard let report = watchdog.prepareForReplacement(appAt: targetURL, runningPID: runningPID) else { return }
+        let bootout = report.bootoutExitCode.map { "\($0)" } ?? "未执行"
+        log.info("替换前停用守护：label=\(report.label ?? "无") launchctl bootout 退出码=\(bootout) 清 running 标记=\(report.removedMarkerPaths.count) 保留=\(report.keptMarkerPaths.count)")
     }
 
     /// 确认备份（新版已成功启动）

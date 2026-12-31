@@ -98,6 +98,15 @@ public struct AppUpdaterConfiguration: @unchecked Sendable {
     public var debugAppcastOverrideURL: URL?
     /// 调试用发布页覆盖地址（仅回环地址生效）
     public var debugReleasesPageOverrideURL: URL?
+    /// 更新替换前是否停用目标 App 的进程守护（AppWatchdog 的 `WatchdogMaintenance.prepareForReplacement`）：
+    /// best-effort `launchctl bootout` 旧守护 + 清旧主进程的 running 标记，避免替换中途被拉起旧版 / 误计异常退出。
+    /// 默认 `true`；目标 App bundle 里没有 `Contents/Library/LaunchAgents/*.watchdog.plist` 时是纯 no-op
+    /// （不跑 launchctl、不碰文件），所以没接守护的 App 不受影响。
+    public var preparesWatchdogForReplacement: Bool
+    /// 安装 / 替换失败（含自动回滚旧版成功、旧版本继续运行）后，让宿主重新登记守护的回调；
+    /// 一般传宿主 `WatchdogController.refreshRegistrationStatus`（守护 agent 在替换前已被 bootout，不补这一步的话
+    /// 旧版继续运行期间没有守护，直到下次正常启动重新登记）。默认 nil = 不处理。
+    public var restoreWatchdogAfterFailedReplacement: (@Sendable () -> Void)?
 
     public init(appName: String,
                 bundleIdentifier: String? = nil,
@@ -119,7 +128,9 @@ public struct AppUpdaterConfiguration: @unchecked Sendable {
                 strings: UpdaterStrings = UpdaterStrings(),
                 logHandler: UpdaterLogHandler? = nil,
                 debugAppcastOverrideURL: URL? = nil,
-                debugReleasesPageOverrideURL: URL? = nil) {
+                debugReleasesPageOverrideURL: URL? = nil,
+                preparesWatchdogForReplacement: Bool = true,
+                restoreWatchdogAfterFailedReplacement: (@Sendable () -> Void)? = nil) {
         self.appName = appName
         self.bundleIdentifier = bundleIdentifier ?? Bundle.main.bundleIdentifier ?? ""
         self.runningAppURL = runningAppURL ?? Bundle.main.bundleURL
@@ -146,6 +157,8 @@ public struct AppUpdaterConfiguration: @unchecked Sendable {
         self.logHandler = logHandler
         self.debugAppcastOverrideURL = debugAppcastOverrideURL
         self.debugReleasesPageOverrideURL = debugReleasesPageOverrideURL
+        self.preparesWatchdogForReplacement = preparesWatchdogForReplacement
+        self.restoreWatchdogAfterFailedReplacement = restoreWatchdogAfterFailedReplacement
     }
 
     /// 便捷初始化：公钥直接传原始 32 字节（而不是 base64 字符串）。
@@ -169,7 +182,9 @@ public struct AppUpdaterConfiguration: @unchecked Sendable {
                 strings: UpdaterStrings = UpdaterStrings(),
                 logHandler: UpdaterLogHandler? = nil,
                 debugAppcastOverrideURL: URL? = nil,
-                debugReleasesPageOverrideURL: URL? = nil) {
+                debugReleasesPageOverrideURL: URL? = nil,
+                preparesWatchdogForReplacement: Bool = true,
+                restoreWatchdogAfterFailedReplacement: (@Sendable () -> Void)? = nil) {
         self.init(appName: appName, bundleIdentifier: bundleIdentifier, sources: sources,
                   publicKeyBase64: publicKey.base64EncodedString(), signingTag: signingTag,
                   defaultsKeyPrefix: defaultsKeyPrefix, defaults: defaults, runningAppURL: runningAppURL,
@@ -178,7 +193,9 @@ public struct AppUpdaterConfiguration: @unchecked Sendable {
                   allowInsecureHTTP: allowInsecureHTTP, policy: policy, temporaryDirectory: temporaryDirectory,
                   applicationsFolder: applicationsFolder, userAgent: userAgent, strings: strings,
                   logHandler: logHandler, debugAppcastOverrideURL: debugAppcastOverrideURL,
-                  debugReleasesPageOverrideURL: debugReleasesPageOverrideURL)
+                  debugReleasesPageOverrideURL: debugReleasesPageOverrideURL,
+                  preparesWatchdogForReplacement: preparesWatchdogForReplacement,
+                  restoreWatchdogAfterFailedReplacement: restoreWatchdogAfterFailedReplacement)
     }
 
     // MARK: - 派生键

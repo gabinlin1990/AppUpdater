@@ -1,6 +1,6 @@
 # AppUpdater
 
-macOS 应用自研更新器，抽自 [tShot](https://github.com/gabinlin1990/tShot) 已在真机多版本验证过的更新实现，独立成一个可复用的 SwiftPM 包（Apache-2.0）。零第三方依赖，只用系统框架：`Foundation` / `CryptoKit` / `Security` / `AppKit`。
+macOS 应用自研更新器，抽自 [tShot](https://github.com/gabinlin1990/tShot) 已在真机多版本验证过的更新实现，独立成一个可复用的 SwiftPM 包（Apache-2.0）。唯一外部依赖是同一作者的 [AppWatchdog](https://github.com/gabinlin1990/AppWatchdog)（固定 `0.1.0`，同样无第三方依赖）：更新替换前 best-effort 停掉目标 App 的守护 agent（`launchctl bootout`）+ 清旧主进程的 running 标记（没有守护的 App 是纯 no-op）；其余只用系统框架：`Foundation` / `CryptoKit` / `Security` / `AppKit`。
 
 - **AppUpdaterCore**：纯逻辑（不 import AppKit / SwiftUI）——appcast 解析与 Ed25519 验签、GitHub + Gitee 多源竞速、多镜像并发下载 + SHA-256 校验、zip 清单安全检查、ditto 解压与代码签名校验、原位替换安装 / 备份 / 回滚、提醒偏好持久化、下载进度聚合。
 - **AppUpdaterUI**：AppKit 层——「发现新版本」面板、下载进度面板、「正在检查更新…」HUD、更新说明 markdown-lite 排版、`UpdaterController` 全流程总控（下载/安装/重启/回滚/弹窗）、设置页模型与视图。
@@ -70,6 +70,13 @@ if SemVer.isNewer(current: session.currentVersion, latest: result.feed.version) 
 }
 ```
 
+应用如果接了进程守护（[AppWatchdog](https://github.com/gabinlin1990/AppWatchdog)，bundle 里带 `Contents/Library/LaunchAgents/<bundleID>.watchdog.plist`），`session.install` / `rollback` 会自动在替换前 `launchctl bootout` 旧守护并清掉旧主进程的 `running.json`；回滚后想让旧版继续运行期间也有守护，加一行回调即可：
+
+```swift
+// WatchdogController 是宿主（旧版进程）的 AppWatchdog 控制器；不设置则回滚后旧版继续运行期间无守护，下次正常启动重新登记
+configuration.restoreWatchdogAfterFailedReplacement = { [weak watchdog] in watchdog?.refreshRegistrationStatus() }
+```
+
 ---
 
 ## AppUpdaterConfiguration 配置项
@@ -97,6 +104,8 @@ if SemVer.isNewer(current: session.currentVersion, latest: result.feed.version) 
 | `logHandler` | `nil` = `os.Logger` | `(UpdaterLogLevel, String) -> Void` 日志回调 |
 | `debugAppcastOverrideURL` | `nil` | 回环地址调试覆盖（不验签、只查它）。**只在宿主 DEBUG 分支里设置** |
 | `debugReleasesPageOverrideURL` | `nil` | 回环地址发布页覆盖 |
+| `preparesWatchdogForReplacement` | `true` | 替换目标 App 前是否停用它的进程守护（AppWatchdog 的 `WatchdogMaintenance.prepareForReplacement`）：best-effort `launchctl bootout` + 清旧主进程 running 标记。目标 bundle 里没有 `Contents/Library/LaunchAgents/*.watchdog.plist` 时是纯 no-op（不跑 launchctl、不碰文件），没接守护的 App 不受影响 |
+| `restoreWatchdogAfterFailedReplacement` | `nil` | 安装 / 替换失败（含自动回滚成功、旧版继续运行）后重新登记守护的回调，一般传宿主 `watchdog.refreshRegistrationStatus`；nil = 不处理（旧版继续运行期间没有守护，下次正常启动重新登记） |
 
 ---
 
@@ -139,16 +148,28 @@ if SemVer.isNewer(current: session.currentVersion, latest: result.feed.version) 
 
 **入口**
 
-- `UpdateSession(configuration:network:archive:signatures:fileManager:)`：
+- `UpdateSession(configuration:network:archive:signatures:fileManager:watchdog:)`：
   - `fetchFeed(using:onLateOutcome:)` / `fetchFeed(kind:requireSignature:)` / `loadSource(_:)` / `decodeFeed(_:requireSignature:)` / `verifySignature(of:)`
   - `downloadAndVerify(_:reporter:)`（多镜像并发；首个 SHA-256 匹配者胜出并取消其余）
   - `unzipAndValidate(_:expectedBundleID:)`（清单安全 → 解压 → 大小 / 文件数上限 → `.app` 位于解压目录内 → bundle id → 代码签名 → 清 quarantine）
   - `downloadAndPrepare(feed:expectedBundleID:reporter:)`
   - `verifyCodeSignature(ofAppAt:expectedBundleID:)`
-  - `install(newApp:replacing:verifySignature:)` / `rollback(backupURL:to:verifySignature:)` / `confirmBackup(_:)` / `installTarget()`
+  - `install(newApp:replacing:verifySignature:runningPID:)`（替换前调 `watchdog.prepareForReplacement`，失败调 `restoreAfterFailedReplacement`）/ `rollback(backupURL:to:verifySignature:)`（成功后调 `restoreAfterFailedReplacement`）/ `confirmBackup(_:)` / `installTarget()`
   - `loadPreferences()` / `savePreferences(_:)` / `recordSkip(version:)` / `recordDisableReminders()` / `setAutoRemindersEnabled(_:)` / `lastCheckedAt()` / `markChecked(at:)` / `isAutoCheckDue(now:)`
   - `performStartupMaintenance(now:stagingParent:)`
   - `static validateZipListing(_:policy:)` / `static sha256Hex(ofFile:)` / `static loopbackURL(_:)`
+
+**替换前的守护处理（AppWatchdog，可注入）**
+
+- `WatchdogReplacementHandling`（协议）：`prepareForReplacement(appAt:runningPID:) -> WatchdogMaintenanceReport?` / `restoreAfterFailedReplacement()`。
+- `AppWatchdogReplacementHandler`（默认，`import AppWatchdog`）：`isEnabled`（= `preparesWatchdogForReplacement`）+ `restore`（= `restoreWatchdogAfterFailedReplacement`）+ 测试注入点 `runCommand` / `isProcessAlive` / `applicationSupportDirectory`。
+  - 目标 App bundle 没有 `Contents/Library/LaunchAgents/*.watchdog.plist` → 返回 nil，**纯 no-op**（不跑 `launchctl`、不碰 Application Support）；
+  - 有 → `WatchdogMaintenance.prepareForReplacement(appAt:runningPID:)`：① best-effort `launchctl bootout gui/<uid>/<label>`（label = bundle 内 plist 的 `Label`，否则 `<bundleID>.watchdog`；失败 / 未登记只记退出码，不抛错）② 只删 owner pid 等于 `runningPID` 或 owner 已死的 `running.json`（`state.json` 不碰）。
+- `NoopWatchdogReplacementHandler`：什么都不做。
+- 更新流程里的时机：`UpdateSession.install` 在 `installer.install` **之前**调 `prepareForReplacement`（默认 `runningPID = getpid()`，即正在跑的旧版），安装抛错时调 `restoreAfterFailedReplacement` 再原样抛出原错误；`UpdateSession.rollback` 成功后调 `restoreAfterFailedReplacement`（回滚失败不调）。
+- 替换成功后由新 App 自己启动时（`WatchdogController.applicationDidFinishLaunching`）按登记指纹重新登记 LaunchAgent，AppUpdater 不写标记、不登记。
+- 宿主想让「回滚后旧版继续运行」期间也保住守护：`configuration.restoreWatchdogAfterFailedReplacement = { [weak watchdog] in watchdog?.refreshRegistrationStatus() }`（AppWatchdog 的 `WatchdogController`）；不设的话旧版继续运行期间没有守护，下次正常启动重新登记。
+- 沙盒 / 非沙盒、AppTranslocation、备份回滚逻辑不受影响：维护动作只读目标 bundle、`Application Support`、`launchctl`，失败不阻断更新。
 
 ## AppUpdaterUI 公共 API 一览
 
@@ -273,7 +294,7 @@ DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer swift test
 
 （如果 `xcode-select -p` 指向 CommandLineTools，需要 `DEVELOPER_DIR` 才能跑 XCTest；构建本身两者都可以。）
 
-当前：**69 个 XCTest 全部通过**，不联网（网络 / 解压 / 代码签名校验都用本地 stub 注入）。覆盖：
+当前：**82 个 XCTest 全部通过**（69 个既有 + `WatchdogReplacementTests` 13 个），不联网（网络 / 解压 / 代码签名校验都用本地 stub 注入；守护测试用临时 bundle + 临时 Application Support + 假命令 runner，不真跑 `launchctl`）。覆盖：
 
 - SemVer 解析 / 比较 / isNewer；appcast 解析与非法输入；下载 / 元数据 / 解压上限；错误文案（中 / 英 / 自定义）
 - 跨版本 `notesSince`；markdown-lite 排版（UI 目标）；`UpdaterStrings` 全字段非空
@@ -283,6 +304,7 @@ DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer swift test
 - 偏好：往返 / 损坏 / 未知版本 / 尾部垃圾 / 非法跳过版本 / 归一化；提醒策略
 - 进度：单源 / 聚合 / 文案 / 阶段 / 上报口节流 / 校验失败退回 / 切源 / 下载失败切源
 - `UpdateSession`（注入 stub）：多源竞速 + 验签、Gitee 流程、回环调试覆盖、镜像竞速与校验失败、非 HTTPS 拒绝、取消、流式 SHA-256、清单校验、软链逃逸 / 错 bundle id / 缺 .app、quarantine 清理、Team requirement / ad-hoc 策略、端到端 `downloadAndPrepare → install → rollback`、检查间隔、启动清理
+- 守护替换处理（`WatchdogReplacementTests`）：替换前调 `prepare`（调用时目标还是旧版、目录里还没有暂存目录）、默认 `runningPID = getpid()`、安装失败 / 回滚失败也调 `restore` 且保留原错误、回滚成功调 `restore` 一次 / 回滚失败不调、开关关掉全程 no-op、无守护 plist 的 App 不跑 `launchctl` 不碰文件、bundle 内 plist 的 `Label` 决定 bootout 目标、`running.json` 只删「pid == runningPID 或 owner 已死」（`state.json` 不碰）、bootout 非 0 不阻断安装
 
 ---
 
@@ -294,6 +316,8 @@ DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer swift test
 - 没有清理 tShot 的 `FloatingPanel` 外观定制；HUD/进度面板用系统默认外观，Dark Mode 跟随系统。
 - `ApplyUpdate` 的调试覆盖（`debugAppcastOverrideURL`）在库里**不会**自动受 `#if DEBUG` 保护 —— 由宿主只在调试构建里设置它；发布版不要传。
 - 多源竞速里「迟到源补提示」的 UI 状态机（`UpdaterController`）只做了编译验证，没有实机验证。
+- 替换前的守护处理（`WatchdogMaintenance.prepareForReplacement` → `launchctl bootout` + 清 `running.json`）只在单测里用**假命令 runner** + 临时 bundle / 临时 Application Support 验证过；真实 `.app` 上的 `launchctl bootout`、真机自更新替换后新 app 重新登记守护，都还没在真机跑过（归 AppWatchdog 的真机验收清单）。
+- 依赖 AppWatchdog 固定 `0.1.0`（`Package.resolved` 锁 revision `7cd2c628…`）；升级需改 `Package.swift` 的 `exact` 并重跑 `swift package resolve`。宿主要求系统 `macOS 14+`（AppWatchdog 的 macOS 13 低限不构成限制）。
 - 真实网络下载（GitHub / Gitee）未在测试中执行（只用本地 stub）；真实 Gitee API 响应格式按 tShot 的解析器（assets[].browser_download_url）处理。
 
 ---
